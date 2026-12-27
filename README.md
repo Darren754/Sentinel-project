@@ -28,6 +28,14 @@ python sentinel.py --run continuous
 `--run continuous` is the default runtime mode and keeps Sentinel in the idle/observe/recognize loop until stopped.
 Press `Ctrl+C` for a graceful shutdown (LEDs off, servo centered, camera closed).
 
+Optional camera preview (hardware mode):
+```bash
+python sentinel.py --run continuous --preview qtgl
+python sentinel.py --run continuous --preview drm
+```
+
+`--preview qtgl` needs a desktop session (`DISPLAY` or `WAYLAND_DISPLAY`). `--preview drm` uses the DRM preview backend. If preview startup fails, Sentinel logs a warning, releases the camera, and continues without preview.
+
 ## Configuration
 Sentinel reads `config.yaml` from the same directory as `sentinel.py`. If the file is missing, the defaults below are used.
 

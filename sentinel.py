@@ -41,6 +41,13 @@ import math
 import signal
 import time
 
+from src.camera import (
+    camera_frame_to_gray,
+    camera_frame_to_rgb,
+    close_picamera,
+    configure_picamera,
+    start_preview_camera,
+)
 from src.face import (
     FaceAuth,
     capture_face_dataset,
@@ -712,7 +719,7 @@ class Pca9685Servo:
 
 
 class PiCameraMotionSensor:
-    def __init__(self) -> None:
+    def __init__(self, picam2=None) -> None:
         import cv2  # type: ignore
         import numpy as np  # type: ignore
         from picamera2 import Picamera2  # type: ignore
@@ -723,21 +730,29 @@ class PiCameraMotionSensor:
         self._last_frame = None
         self._last_trigger = 0.0
         self._prev_gray = None
+        self._closed = False
 
-        self.picam2 = Picamera2()
-        self.picam2.configure(self.picam2.create_preview_configuration(main={"size": (640, 480), "format": "XRGB8888"}))
-        self.picam2.start()
+        if picam2 is None:
+            self.picam2 = Picamera2()
+            try:
+                configure_picamera(self.picam2)
+                self.picam2.start()
+            except Exception:
+                close_picamera(self.picam2, stop_preview=False)
+                raise
+        else:
+            self.picam2 = picam2
 
     def get_last_frame_rgb(self):
         return self._last_frame
 
     def check_motion_direction(self) -> Tuple[bool, str, int, float]:
         cv2 = self._cv2
-        frame = self.picam2.capture_array()
+        frame = camera_frame_to_rgb(self.picam2.capture_array())
         self._last_frame = frame
-        h, w, _ = frame.shape
+        h, w = frame.shape[:2]
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+        gray = camera_frame_to_gray(frame)
         gray = cv2.GaussianBlur(gray, (21, 21), 0)
 
         if self._prev_gray is None:
@@ -785,10 +800,10 @@ class PiCameraMotionSensor:
         return True, direction, motion_score, x_norm
 
     def close(self) -> None:
-        try:
-            self.picam2.stop()
-        except Exception:
-            pass
+        if self._closed:
+            return
+        self._closed = True
+        close_picamera(self.picam2, stop_preview=True)
 
 
 def build_servo(simulate: bool) -> ServoDriver:
@@ -797,10 +812,10 @@ def build_servo(simulate: bool) -> ServoDriver:
     return Pca9685Servo()
 
 
-def build_system(simulate: bool) -> Tuple[LedRing, ServoDriver, MotionSensor, bool]:
+def build_system(simulate: bool, picam2=None) -> Tuple[LedRing, ServoDriver, MotionSensor, bool]:
     if simulate:
         return SimLedRing(), SimServo(), SimSensor(), True
-    return Ws281xRing(), Pca9685Servo(), PiCameraMotionSensor(), False
+    return Ws281xRing(), Pca9685Servo(), PiCameraMotionSensor(picam2=picam2), False
 
 
 class UnknownFaceAuth:
@@ -815,78 +830,89 @@ class UnknownFaceAuth:
 # -----------------------
 async def run_sentinel(*, simulate: bool, duration: Optional[float], run_mode: str, enable_face: bool,
                        model: Path, labels: Path, face_threshold: float, unknown_alert: bool,
-                       log_level: str) -> None:
+                       log_level: str, picam2=None) -> None:
     log = build_logger(log_level)
     shared = Shared()
 
     if run_mode != "continuous":
         raise ValueError(f"Unsupported run mode: {run_mode}")
 
-    ring, servo, sensor, sim_active = build_system(simulate)
-    if sim_active:
-        log.info("Simulation mode active.")
-
-    face = None
-    if enable_face and not sim_active:
-        try:
-            face = FaceAuth(model, labels, threshold=face_threshold)
-            log.info("Face recognition enabled threshold=%.1f", face_threshold)
-        except (FileNotFoundError, RuntimeError, OSError, ValueError, ImportError) as exc:
-            face = UnknownFaceAuth()
-            log.warning("Face recognition unavailable (%s). Falling back to Unknown.", exc)
-
-    tasks = [
-        asyncio.create_task(led_task(shared, ring), name="led_task"),
-        asyncio.create_task(servo_task(shared, servo), name="servo_task"),
-        asyncio.create_task(camera_task(shared, sensor, face, unknown_alert=unknown_alert, log=log), name="camera_task"),
-    ]
-
-    stop_event = asyncio.Event()
-
-    def _request_shutdown() -> None:
-        if not stop_event.is_set():
-            log.info("Shutdown requested. Stopping Sentinel...")
-            stop_event.set()
-
-    if duration is None:
-        try:
-            loop = asyncio.get_running_loop()
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                loop.add_signal_handler(sig, _request_shutdown)
-        except (NotImplementedError, RuntimeError, ValueError):
-            pass
-
+    ring = None
+    servo = None
+    sensor = None
+    tasks = []
     try:
+        ring, servo, sensor, sim_active = build_system(simulate, picam2=picam2)
+        if sim_active:
+            log.info("Simulation mode active.")
+
+        face = None
+        if enable_face and not sim_active:
+            try:
+                face = FaceAuth(model, labels, threshold=face_threshold)
+                log.info("Face recognition enabled threshold=%.1f", face_threshold)
+            except (FileNotFoundError, RuntimeError, OSError, ValueError, ImportError) as exc:
+                face = UnknownFaceAuth()
+                log.warning("Face recognition unavailable (%s). Falling back to Unknown.", exc)
+
+        tasks = [
+            asyncio.create_task(led_task(shared, ring), name="led_task"),
+            asyncio.create_task(servo_task(shared, servo), name="servo_task"),
+            asyncio.create_task(camera_task(shared, sensor, face, unknown_alert=unknown_alert, log=log), name="camera_task"),
+        ]
+
+        stop_event = asyncio.Event()
+
+        def _request_shutdown() -> None:
+            if not stop_event.is_set():
+                log.info("Shutdown requested. Stopping Sentinel...")
+                stop_event.set()
+
         if duration is None:
-            await stop_event.wait()
-        else:
-            await asyncio.sleep(duration)
-    except KeyboardInterrupt:
-        _request_shutdown()
+            try:
+                loop = asyncio.get_running_loop()
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    loop.add_signal_handler(sig, _request_shutdown)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+
+        try:
+            if duration is None:
+                await stop_event.wait()
+            else:
+                await asyncio.sleep(duration)
+        except KeyboardInterrupt:
+            _request_shutdown()
     finally:
         for t in tasks:
             t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
-        try:
-            ring.clear()
-        except Exception:
-            pass
+        if ring is not None:
+            try:
+                ring.clear()
+            except Exception:
+                pass
 
-        try:
-            servo.set_angle(CFG.servo_center)
-        except Exception:
-            pass
+        if servo is not None:
+            try:
+                servo.set_angle(CFG.servo_center)
+            except Exception:
+                pass
 
-        try:
-            servo.close()
-        except Exception:
-            pass
+            try:
+                servo.close()
+            except Exception:
+                pass
 
-        try:
-            sensor.close()
-        except Exception:
-            pass
+        if sensor is not None:
+            try:
+                sensor.close()
+            except Exception:
+                pass
+        elif picam2 is not None:
+            close_picamera(picam2, stop_preview=True)
 
 
 # -----------------------
@@ -898,6 +924,7 @@ def build_arg_parser(settings: Settings) -> argparse.ArgumentParser:
     p.add_argument("--run", choices=["continuous"], default="continuous", help="Runtime mode.")
     p.add_argument("--duration", type=float, default=None, help="Run for N seconds then exit.")
     p.add_argument("--log-level", default="INFO", help="DEBUG|INFO|WARNING|ERROR")
+    p.add_argument("--preview", choices=["off", "none", "qtgl", "drm"], default="off", help="Camera preview mode.")
 
     p.add_argument("--enable-face", action="store_true", help="Enable LBPH recognition during runtime.")
     p.add_argument("--model", default=settings.model_path, help="LBPH model file.")
@@ -1048,19 +1075,31 @@ def dispatch_cli() -> None:
         asyncio.run(_run_servo_test())
         return
 
-    asyncio.run(
-        run_sentinel(
-            simulate=bool(args.simulate),
-            duration=args.duration,
-            run_mode=str(args.run),
-            enable_face=bool(args.enable_face),
-            model=Path(args.model).expanduser(),
-            labels=Path(args.labels).expanduser(),
-            face_threshold=float(args.face_threshold),
-            unknown_alert=bool(args.unknown_alert),
-            log_level=str(args.log_level),
+    preview_camera: Optional[Any] = None
+    preview_mode = str(args.preview).lower()
+    log = build_logger(str(args.log_level))
+    try:
+        if args.simulate and preview_mode in {"qtgl", "drm"}:
+            log.info("Preview ignored in simulation mode.")
+        elif not args.simulate and preview_mode in {"qtgl", "drm"}:
+            preview_camera = start_preview_camera(preview_mode, log)
+
+        asyncio.run(
+            run_sentinel(
+                simulate=bool(args.simulate),
+                duration=args.duration,
+                run_mode=str(args.run),
+                enable_face=bool(args.enable_face),
+                model=Path(args.model).expanduser(),
+                labels=Path(args.labels).expanduser(),
+                face_threshold=float(args.face_threshold),
+                unknown_alert=bool(args.unknown_alert),
+                log_level=str(args.log_level),
+                picam2=preview_camera,
+            )
         )
-    )
+    finally:
+        close_picamera(preview_camera, stop_preview=True)
 
 
 if __name__ == "__main__":
