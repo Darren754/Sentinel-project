@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+from src.camera import camera_frame_to_rgb, close_picamera, configure_picamera
+
 import json
 import shutil
 import time
@@ -38,6 +40,7 @@ class FaceAuth:
     def recognize(self, frame_rgb) -> Tuple[Optional[str], float]:
         """Return (name|None, distance)."""
         cv2 = self._cv2
+        frame_rgb = camera_frame_to_rgb(frame_rgb)
         gray = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2GRAY)
 
         faces = self._cascade.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=5, minSize=(80, 80))
@@ -84,10 +87,11 @@ def capture_face_dataset(
 
     cascade = _haar_cascade(cv2)
 
-    picam2 = Picamera2()
-    picam2.configure(picam2.create_preview_configuration(main={"size": (640, 480), "format": "RGB888"}))
-    picam2.start()
+    picam2 = None
     try:
+        picam2 = Picamera2()
+        configure_picamera(picam2)
+        picam2.start()
         time.sleep(settle_ms / 1000.0)
 
         saved = 0
@@ -96,7 +100,7 @@ def capture_face_dataset(
         print("Tip: vary angle + distance slightly. Press Ctrl+C to stop.")
 
         while saved < count:
-            frame = picam2.capture_array()
+            frame = camera_frame_to_rgb(picam2.capture_array())
             gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
 
             faces = cascade.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=5, minSize=(80, 80))
@@ -124,10 +128,7 @@ def capture_face_dataset(
 
         print("Done.")
     finally:
-        try:
-            picam2.stop()
-        except Exception:
-            pass
+        close_picamera(picam2, stop_preview=False)
 
 
 def _scan_one_image(cv2_mod, cascade, img_path: Path) -> Tuple[str, int]:
