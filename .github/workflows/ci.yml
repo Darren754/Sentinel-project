@@ -17,4 +17,8 @@ jobs:
         with:
           python-version: "3.11"
       - name: Compile check
-        run: python -m compileall sentinel.py src
+        run: python -m compileall sentinel.py src tests
+      - name: Install test dependencies
+        run: pip install PyYAML
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v

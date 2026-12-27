@@ -48,16 +48,35 @@ Config fields:
   - `led_pin` (default GPIO18)
   - `led_brightness` (0-255)
   - `pca9685_i2c_address` (default `0x40`)
-  - `servo_channel`
+  - `servo_channel` (pan, `0-15`)
+  - `tilt_channel` (optional tilt, `0-15`; leave unset/null unless a tilt servo is wired)
   - `servo_left` / `servo_center` / `servo_right`
+  - `tilt_min` / `tilt_max` / `tilt_up` / `tilt_center` / `tilt_down` (used only when tilt is enabled; omitted values fall back to the pan range)
 - **Capture defaults**
   - `capture_count_default` (default `25`)
+- **Servo ramping**
+  - `ramp_step_deg` (default `2`)
+  - `ramp_step_ms` (default `20`)
 
 ## Usage
 ### Simulation (no Pi hardware)
 ```bash
 python sentinel.py --simulate --duration 60
 ```
+
+
+### Servo ramp test
+```bash
+python sentinel.py --simulate servo-test pan left
+python sentinel.py --simulate --tilt-channel 1 servo-test tilt up
+```
+These commands use ramped movement (small angle steps + async delays) instead of instant jumps.
+
+Tilt is opt-in. Pan-only setups must leave `tilt_channel` unset; Sentinel will not invent a tilt channel or write PWM to an unused PCA9685 output. Channel numbers must be in `0-15`, and pan/tilt cannot share a channel.
+
+Servo construction does not command either axis. Physical position is unknown at startup, so the first ramped move uses the configured center as the software reference. Keep the mechanism clear: that first PWM write can still move a servo that was not already near center. After an axis has been commanded, later moves ramp from the last written angle.
+
+A normal tracking run still centers the pan servo when the servo task starts, matching previous pan-only behavior. Tilt is not driven during tracking unless you add a later tilt-tracking change.
 
 ### Face recognition (requires trained model)
 ```bash
@@ -123,6 +142,8 @@ sudo -E .venv/bin/python sentinel.py
 ### Hardware assumptions
 - WS2812 data on GPIO18 (Pin 12)
 - PCA9685 at I2C address `0x40`
+- Pan servo on `servo_channel` (default `0`)
+- Optional tilt servo only when `tilt_channel` is set explicitly
 - Camera uses picamera2/libcamera
 
 These are imported only in hardware mode, so simulation can run on any machine.

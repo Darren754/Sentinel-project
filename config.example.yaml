@@ -20,13 +20,30 @@ hardware:
   led_brightness: 35
   # PCA9685 I2C address.
   pca9685_i2c_address: 0x40
-  # Servo channel on the PCA9685.
+  # Pan servo channel on the PCA9685 (0-15).
   servo_channel: 0
-  # Servo angles (degrees).
+  # Optional tilt servo channel (0-15). Leave unset/null unless a tilt servo is wired.
+  # Tilt is never inferred from servo_channel + 1.
+  tilt_channel: null
+  # Pan angles (degrees).
   servo_left: 130
   servo_center: 90
   servo_right: 50
+  # Tilt limits/angles, used only when tilt_channel is set.
+  # If omitted, tilt_min/max fall back to 20/160 and tilt_up/center/down fall back
+  # to servo_left/center/right.
+  tilt_min: 40
+  tilt_max: 140
+  tilt_up: 120
+  tilt_center: 90
+  tilt_down: 60
 
 capture:
   # Default number of images to capture.
   capture_count_default: 25
+
+servo:
+  # Ramping increment in degrees per step.
+  ramp_step_deg: 2
+  # Delay between ramp steps in milliseconds.
+  ramp_step_ms: 20

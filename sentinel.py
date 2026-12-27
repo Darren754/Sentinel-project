@@ -31,7 +31,7 @@ Notes:
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from pathlib import Path
-from typing import Optional, Protocol, Tuple
+from typing import Any, Optional, Protocol, Tuple
 
 import argparse
 import asyncio
@@ -74,6 +74,15 @@ class Settings:
     servo_left: int = 130
     servo_right: int = 50
     servo_center: int = 90
+    # Tilt is opt-in. Leave unset unless a tilt servo is wired.
+    tilt_channel: Optional[int] = None
+    tilt_min: int = 20
+    tilt_max: int = 160
+    tilt_up: int = 130
+    tilt_down: int = 50
+    tilt_center: int = 90
+    ramp_step_deg: int = 2
+    ramp_step_ms: int = 20
 
     move_step_deg: int = 2
     servo_tick_sec: float = 0.03
@@ -113,15 +122,72 @@ def _load_yaml_config(config_path: Path) -> dict:
     return data
 
 
+PCA9685_CHANNEL_MIN = 0
+PCA9685_CHANNEL_MAX = 15
+
+
+def _mapping(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _config_get(primary: dict, secondary: dict, key: str, default: Any) -> Any:
+    if key in primary:
+        return primary.get(key)
+    if key in secondary:
+        return secondary.get(key)
+    return default
+
+
+def _optional_channel(value: Any, name: str) -> Optional[int]:
+    if value is None or value == "":
+        return None
+    try:
+        channel = int(value)
+    except (TypeError, ValueError) as exc:
+        raise SystemExit(f"{name} must be an integer PCA9685 channel 0-15, got {value!r}") from exc
+    return channel
+
+
+def validate_servo_settings(settings: Settings) -> None:
+    pan = int(settings.servo_channel)
+    if pan < PCA9685_CHANNEL_MIN or pan > PCA9685_CHANNEL_MAX:
+        raise SystemExit(
+            f"servo_channel must be between {PCA9685_CHANNEL_MIN} and {PCA9685_CHANNEL_MAX}, got {pan}"
+        )
+
+    if settings.servo_min > settings.servo_max:
+        raise SystemExit("servo_min cannot be greater than servo_max")
+
+    if settings.tilt_channel is None:
+        return
+
+    tilt = int(settings.tilt_channel)
+    if tilt < PCA9685_CHANNEL_MIN or tilt > PCA9685_CHANNEL_MAX:
+        raise SystemExit(
+            f"tilt_channel must be between {PCA9685_CHANNEL_MIN} and {PCA9685_CHANNEL_MAX}, got {tilt}"
+        )
+    if tilt == pan:
+        raise SystemExit("tilt_channel must be different from servo_channel")
+    if settings.tilt_min > settings.tilt_max:
+        raise SystemExit("tilt_min cannot be greater than tilt_max")
+
+
+def tilt_configured(settings: Optional[Settings] = None) -> bool:
+    cfg = CFG if settings is None else settings
+    return cfg.tilt_channel is not None
+
+
 def load_settings(config_path: Path) -> Tuple[Settings, bool]:
     if not config_path.exists():
+        validate_servo_settings(CFG)
         return CFG, False
 
     data = _load_yaml_config(config_path)
 
-    paths = data.get("paths", {}) if isinstance(data.get("paths", {}), dict) else {}
-    hardware = data.get("hardware", {}) if isinstance(data.get("hardware", {}), dict) else {}
-    capture = data.get("capture", {}) if isinstance(data.get("capture", {}), dict) else {}
+    paths = _mapping(data.get("paths", {}))
+    hardware = _mapping(data.get("hardware", {}))
+    servo = _mapping(data.get("servo", {}))
+    capture = _mapping(data.get("capture", {}))
 
     models_dir = paths.get("models_dir", CFG.models_dir)
     model_path = paths.get("model_path")
@@ -130,6 +196,14 @@ def load_settings(config_path: Path) -> Tuple[Settings, bool]:
         model_path = str(Path(models_dir) / "lbph.yml")
     if labels_path is None and "models_dir" in paths:
         labels_path = str(Path(models_dir) / "labels.json")
+
+    servo_left = hardware.get("servo_left", CFG.servo_left)
+    servo_center = hardware.get("servo_center", CFG.servo_center)
+    servo_right = hardware.get("servo_right", CFG.servo_right)
+    tilt_channel = _optional_channel(
+        _config_get(hardware, servo, "tilt_channel", CFG.tilt_channel),
+        "tilt_channel",
+    )
 
     settings = replace(
         CFG,
@@ -142,11 +216,21 @@ def load_settings(config_path: Path) -> Tuple[Settings, bool]:
         led_brightness=hardware.get("led_brightness", CFG.led_brightness),
         pca9685_i2c_address=hardware.get("pca9685_i2c_address", CFG.pca9685_i2c_address),
         servo_channel=hardware.get("servo_channel", CFG.servo_channel),
-        servo_left=hardware.get("servo_left", CFG.servo_left),
-        servo_center=hardware.get("servo_center", CFG.servo_center),
-        servo_right=hardware.get("servo_right", CFG.servo_right),
+        servo_left=servo_left,
+        servo_center=servo_center,
+        servo_right=servo_right,
+        tilt_channel=tilt_channel,
+        # When tilt is enabled, omitted tilt limits fall back to the pan range.
+        tilt_min=int(_config_get(hardware, servo, "tilt_min", CFG.servo_min)),
+        tilt_max=int(_config_get(hardware, servo, "tilt_max", CFG.servo_max)),
+        tilt_up=int(_config_get(hardware, servo, "tilt_up", servo_left)),
+        tilt_down=int(_config_get(hardware, servo, "tilt_down", servo_right)),
+        tilt_center=int(_config_get(hardware, servo, "tilt_center", servo_center)),
+        ramp_step_deg=servo.get("ramp_step_deg", CFG.ramp_step_deg),
+        ramp_step_ms=servo.get("ramp_step_ms", CFG.ramp_step_ms),
         capture_count_default=capture.get("capture_count_default", CFG.capture_count_default),
     )
+    validate_servo_settings(settings)
     return settings, True
 
 
@@ -185,6 +269,11 @@ class LedRing(Protocol):
 
 class ServoDriver(Protocol):
     def set_angle(self, angle: int) -> None: ...
+    async def move_to(
+        self,
+        pan_target: Optional[int] = None,
+        tilt_target: Optional[int] = None,
+    ) -> None: ...
     def close(self) -> None: ...
 
 
@@ -320,6 +409,22 @@ def _step_towards(current: int, target: int, step: int) -> int:
     return max(target, current - step)
 
 
+def _clamp_pan(angle: int) -> int:
+    return int(clamp(angle, CFG.servo_min, CFG.servo_max))
+
+
+def _clamp_tilt(angle: int) -> int:
+    return int(clamp(angle, CFG.tilt_min, CFG.tilt_max))
+
+
+def _assumed_pan_center() -> int:
+    return _clamp_pan(CFG.servo_center)
+
+
+def _assumed_tilt_center() -> int:
+    return _clamp_tilt(CFG.tilt_center)
+
+
 async def servo_task(shared: Shared, servo: ServoDriver) -> None:
     current = int(clamp(CFG.servo_center, CFG.servo_min, CFG.servo_max))
     servo.set_angle(current)
@@ -421,8 +526,29 @@ class SimLedRing:
 
 
 class SimServo:
+    def __init__(self) -> None:
+        # Simulation does not invent a physical pose at construction time.
+        self._current_pan_angle: Optional[int] = None
+        self._current_tilt_angle: Optional[int] = None
+
     def set_angle(self, angle: int) -> None:
-        return
+        self._current_pan_angle = _clamp_pan(angle)
+
+    async def move_to(
+        self,
+        pan_target: Optional[int] = None,
+        tilt_target: Optional[int] = None,
+    ) -> None:
+        if pan_target is not None:
+            self._current_pan_angle = _clamp_pan(pan_target)
+        if tilt_target is not None:
+            if not tilt_configured():
+                raise SystemExit(
+                    "Tilt is not configured. Set hardware.tilt_channel in config.yaml "
+                    "or pass --tilt-channel to enable tilt."
+                )
+            self._current_tilt_angle = _clamp_tilt(tilt_target)
+        await asyncio.sleep(0)
 
     def close(self) -> None:
         return
@@ -475,14 +601,111 @@ class Ws281xRing:
 
 
 class Pca9685Servo:
-    def __init__(self) -> None:
-        from adafruit_servokit import ServoKit  # type: ignore
+    def __init__(self, kit: Any = None) -> None:
+        validate_servo_settings(CFG)
+        if kit is None:
+            from adafruit_servokit import ServoKit  # type: ignore
 
-        self._kit = ServoKit(channels=16, address=CFG.pca9685_i2c_address)
+            kit = ServoKit(channels=16, address=CFG.pca9685_i2c_address)
+
+        self._kit = kit
+        self._pan_channel = int(CFG.servo_channel)
+        self._tilt_channel = None if CFG.tilt_channel is None else int(CFG.tilt_channel)
+        # Physical position is unknown until the first explicit command.
+        # Do not write PWM here: a blind center write can jump an off-center servo,
+        # and an unconfigured tilt channel must stay untouched.
+        self._current_pan_angle: Optional[int] = None
+        self._current_tilt_angle: Optional[int] = None
+
+    def _set_pan_angle(self, angle: int) -> None:
+        self._kit.servo[self._pan_channel].angle = angle
+
+    def _set_tilt_angle(self, angle: int) -> None:
+        if self._tilt_channel is None:
+            raise SystemExit(
+                "Tilt is not configured. Set hardware.tilt_channel in config.yaml "
+                "or pass --tilt-channel to enable tilt."
+            )
+        self._kit.servo[self._tilt_channel].angle = angle
 
     def set_angle(self, angle: int) -> None:
-        angle = int(clamp(angle, CFG.servo_min, CFG.servo_max))
-        self._kit.servo[CFG.servo_channel].angle = angle
+        angle = _clamp_pan(angle)
+        self._set_pan_angle(angle)
+        self._current_pan_angle = angle
+
+    def _prepare_axis_start(
+        self,
+        current: Optional[int],
+        assumed_center: int,
+    ) -> Tuple[int, bool]:
+        """Return the software start angle and whether a first hold write is needed.
+
+        If the axis has never been commanded, physical position is unknown. Ramping
+        then uses the configured center as the software reference. When the target
+        equals that assumed center, a hold write is still required so the axis is
+        actually commanded.
+        """
+        if current is not None:
+            return current, False
+        return assumed_center, True
+
+    async def move_to(
+        self,
+        pan_target: Optional[int] = None,
+        tilt_target: Optional[int] = None,
+    ) -> None:
+        move_pan = pan_target is not None
+        move_tilt = tilt_target is not None
+        if move_tilt and self._tilt_channel is None:
+            raise SystemExit(
+                "Tilt is not configured. Set hardware.tilt_channel in config.yaml "
+                "or pass --tilt-channel to enable tilt."
+            )
+
+        if move_pan:
+            pan_target = _clamp_pan(int(pan_target))
+            start_pan, pan_needs_hold = self._prepare_axis_start(
+                self._current_pan_angle, _assumed_pan_center()
+            )
+            self._current_pan_angle = start_pan
+            if pan_needs_hold and pan_target == start_pan:
+                self._set_pan_angle(start_pan)
+        else:
+            pan_target = self._current_pan_angle
+
+        if move_tilt:
+            tilt_target = _clamp_tilt(int(tilt_target))
+            start_tilt, tilt_needs_hold = self._prepare_axis_start(
+                self._current_tilt_angle, _assumed_tilt_center()
+            )
+            self._current_tilt_angle = start_tilt
+            if tilt_needs_hold and tilt_target == start_tilt:
+                self._set_tilt_angle(start_tilt)
+        else:
+            tilt_target = self._current_tilt_angle
+
+        step = max(1, int(CFG.ramp_step_deg))
+        pause_sec = max(0, int(CFG.ramp_step_ms)) / 1000.0
+
+        def _pan_done() -> bool:
+            return (not move_pan) or self._current_pan_angle == pan_target
+
+        def _tilt_done() -> bool:
+            return (not move_tilt) or self._current_tilt_angle == tilt_target
+
+        while not _pan_done() or not _tilt_done():
+            if move_pan and self._current_pan_angle != pan_target:
+                next_pan = _step_towards(int(self._current_pan_angle), int(pan_target), step)
+                self._set_pan_angle(next_pan)
+                self._current_pan_angle = next_pan
+
+            if move_tilt and self._current_tilt_angle != tilt_target:
+                next_tilt = _step_towards(int(self._current_tilt_angle), int(tilt_target), step)
+                self._set_tilt_angle(next_tilt)
+                self._current_tilt_angle = next_tilt
+
+            if not _pan_done() or not _tilt_done():
+                await asyncio.sleep(pause_sec)
 
     def close(self) -> None:
         return
@@ -566,6 +789,12 @@ class PiCameraMotionSensor:
             self.picam2.stop()
         except Exception:
             pass
+
+
+def build_servo(simulate: bool) -> ServoDriver:
+    if simulate:
+        return SimServo()
+    return Pca9685Servo()
 
 
 def build_system(simulate: bool) -> Tuple[LedRing, ServoDriver, MotionSensor, bool]:
@@ -675,6 +904,12 @@ def build_arg_parser(settings: Settings) -> argparse.ArgumentParser:
     p.add_argument("--labels", default=settings.labels_path, help="Labels json file.")
     p.add_argument("--face-threshold", type=float, default=settings.face_threshold, help="LBPH distance threshold (lower=stiffer).")
     p.add_argument("--unknown-alert", action="store_true", help="Set ALERT state when face is unknown.")
+    p.add_argument(
+        "--tilt-channel",
+        type=int,
+        default=None,
+        help="Enable the tilt servo on this PCA9685 channel (0-15). Omit to leave tilt unused.",
+    )
 
     sub = p.add_subparsers(dest="cmd", required=False)
 
@@ -692,6 +927,10 @@ def build_arg_parser(settings: Settings) -> argparse.ArgumentParser:
     tr.add_argument("--dataset", required=True)
     tr.add_argument("--model-out", required=True)
     tr.add_argument("--labels-out", required=True)
+
+    servo_test = sub.add_parser("servo-test", help="Ramped pan/tilt servo movement test")
+    servo_test.add_argument("axis", choices=["pan", "tilt"])
+    servo_test.add_argument("direction", choices=["left", "right", "up", "down", "center"])
 
     return p
 
@@ -740,6 +979,10 @@ def dispatch_cli() -> None:
     parser = build_arg_parser(CFG)
     args = parser.parse_args()
 
+    if args.tilt_channel is not None:
+        CFG = replace(CFG, tilt_channel=int(args.tilt_channel))
+    validate_servo_settings(CFG)
+
     if args.cmd == "capture-face":
         capture_face_dataset(name=args.name, count=args.count, out_dir=Path(args.out))
         if not args.no_train:
@@ -757,6 +1000,52 @@ def dispatch_cli() -> None:
 
     if args.cmd == "train-lbph":
         train_lbph(Path(args.dataset), Path(args.model_out), Path(args.labels_out))
+        return
+
+    if args.cmd == "servo-test":
+        pan_target: Optional[int] = None
+        tilt_target: Optional[int] = None
+
+        if args.axis == "pan":
+            if args.direction == "left":
+                pan_target = CFG.servo_left
+            elif args.direction == "right":
+                pan_target = CFG.servo_right
+            elif args.direction == "center":
+                pan_target = CFG.servo_center
+            else:
+                raise SystemExit("pan direction must be one of: left, right, center")
+        else:
+            if not tilt_configured():
+                raise SystemExit(
+                    "Tilt is not configured. Set hardware.tilt_channel in config.yaml "
+                    "or pass --tilt-channel before running a tilt servo-test."
+                )
+            if args.direction == "up":
+                tilt_target = CFG.tilt_up
+            elif args.direction == "down":
+                tilt_target = CFG.tilt_down
+            elif args.direction == "center":
+                tilt_target = CFG.tilt_center
+            else:
+                raise SystemExit("tilt direction must be one of: up, down, center")
+
+        print(
+            "Servo startup: physical position is unknown until the first command. "
+            "Construction does not write PWM. The first ramped move uses the configured "
+            "center as the software reference, so the first write can still move a servo "
+            "that was not already near center."
+        )
+
+        servo = build_servo(simulate=bool(args.simulate))
+
+        async def _run_servo_test() -> None:
+            try:
+                await servo.move_to(pan_target, tilt_target)
+            finally:
+                servo.close()
+
+        asyncio.run(_run_servo_test())
         return
 
     asyncio.run(
